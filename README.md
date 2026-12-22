@@ -11,7 +11,7 @@ A Model Context Protocol (MCP) tool suite that allows an LLM to dynamically read
               v
 [ Python MCP Server ]  <---->  [ LCSC Public API ]
               |
-              | WebSocket JSON (ws://localhost:8765)
+              | WebSocket JSON (ws://localhost:3579)
               v
 [ EasyEDA Extension Bridge (Browser) ]
               |

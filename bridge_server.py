@@ -1,6 +1,8 @@
 import asyncio
+import errno
 import json
 import logging
+import random
 import re
 import uuid
 from contextlib import asynccontextmanager
@@ -17,12 +19,24 @@ mcp = MCPServer(name="EasyEDA Standard Bridge")
 _browser_connections: Dict[str, websockets.WebSocketServerProtocol] = {}
 _pending_requests: Dict[str, asyncio.Future] = {}
 
+WS_PORT = 3579
+
+# Only one process can own WS_PORT, but MCP clients may start several copies of
+# this server. The first copy (primary) talks to the browser; the others connect
+# to it on PEER_PATH and relay their requests through it.
+PEER_PATH = "/peer"
+_primary_link: Optional[Any] = None  # connection to the primary, if we are a peer
+_peer_requests: Dict[str, asyncio.Future] = {}
+
 
 def _generate_req_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
 async def _send_to_browser(action: str, args: Dict[str, Any], timeout: float = 60.0) -> Any:
+    if _primary_link is not None:
+        return await _send_via_primary(action, args, timeout)
+
     if not _browser_connections:
         raise ConnectionError("EasyEDA browser tab not connected via WebSocket.")
 
@@ -69,7 +83,65 @@ async def _handle_ws_message(conn_id: str, message: str) -> None:
                 future.set_exception(RuntimeError(error_msg))
 
 
+async def _send_via_primary(action: str, args: Dict[str, Any], timeout: float) -> Any:
+    """Relay a browser request through the process that owns WS_PORT."""
+    req_id = _generate_req_id()
+    future: asyncio.Future = asyncio.get_running_loop().create_future()
+    _peer_requests[req_id] = future
+    try:
+        await _primary_link.send(json.dumps({
+            "req_id": req_id,
+            "action": action,
+            "args": args,
+            "timeout": timeout,
+        }))
+        # The primary enforces the timeout; the margin covers a hung primary.
+        return await asyncio.wait_for(future, timeout=timeout + 5)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"Timed out waiting for browser response (req_id={req_id})")
+    finally:
+        _peer_requests.pop(req_id, None)
+
+
+async def _serve_peer(ws: Any) -> None:
+    """Primary side: run requests from another copy of this server."""
+    # Browsers always send Origin, so this keeps web pages out of the relay.
+    if ws.request.headers.get("Origin") or ws.remote_address[0] not in ("127.0.0.1", "::1"):
+        await ws.close(1008, "peer connections are local only")
+        return
+
+    async def run(request: Dict[str, Any]) -> None:
+        reply: Dict[str, Any] = {"req_id": request["req_id"]}
+        try:
+            reply["data"] = await _send_to_browser(
+                request["action"], request["args"], timeout=request["timeout"]
+            )
+            reply["status"] = "success"
+        except Exception as exc:
+            reply.update(status="error", error=str(exc))
+        try:
+            await ws.send(json.dumps(reply))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+
+    logger.info("Peer server connected")
+    tasks = set()
+    try:
+        async for message in ws:
+            task = asyncio.create_task(run(json.loads(message)))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        logger.info("Peer server disconnected")
+
+
 async def _ws_handler(ws: websockets.WebSocketServerProtocol) -> None:
+    if ws.request.path == PEER_PATH:
+        await _serve_peer(ws)
+        return
+
     conn_id = _generate_req_id()
     _browser_connections[conn_id] = ws
     logger.info("Browser connected: %s", conn_id)
@@ -87,15 +159,71 @@ async def _ws_handler(ws: websockets.WebSocketServerProtocol) -> None:
                 _pending_requests.pop(req_id, None)
 
 
+async def _try_listen() -> Optional[Any]:
+    """Become the primary, or return None if another process owns the port."""
+    try:
+        server = await websockets.serve(_ws_handler, "localhost", WS_PORT)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        return None
+    logger.info("WebSocket server listening on ws://localhost:%d", WS_PORT)
+    return server
+
+
+async def _relay_until_closed() -> None:
+    """Peer side: stay connected to the primary until it goes away."""
+    global _primary_link
+    url = f"ws://127.0.0.1:{WS_PORT}{PEER_PATH}"
+    async with websockets.connect(url, max_size=None, proxy=None) as ws:
+        _primary_link = ws
+        logger.info("Port %d is in use, relaying through the running server", WS_PORT)
+        try:
+            async for message in ws:
+                reply = json.loads(message)
+                future = _peer_requests.get(reply.get("req_id"))
+                if future is None or future.done():
+                    continue
+                if reply.get("status") == "success":
+                    future.set_result(reply.get("data"))
+                else:
+                    future.set_exception(RuntimeError(reply.get("error", "Unknown browser error")))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            _primary_link = None
+            for future in _peer_requests.values():
+                if not future.done():
+                    future.set_exception(ConnectionError("Primary bridge server disconnected"))
+
+
 @asynccontextmanager
 async def _lifespan(server: MCPServer):
-    _ws_server = await websockets.serve(_ws_handler, "localhost", 3579)
-    logger.info("WebSocket server listening on ws://localhost:3579")
+    ws_server = await _try_listen()
+
+    async def relay_or_take_over() -> None:
+        nonlocal ws_server
+        while ws_server is None:
+            try:
+                await _relay_until_closed()
+            except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
+                logger.warning("Cannot relay through port %d: %s", WS_PORT, exc)
+            # Jitter so that several peers do not race for the port.
+            await asyncio.sleep(random.uniform(0.2, 1.0))
+            try:
+                ws_server = await _try_listen()
+            except OSError as exc:
+                logger.warning("Cannot listen on port %d: %s", WS_PORT, exc)
+
+    task = asyncio.create_task(relay_or_take_over())
     try:
         yield
     finally:
-        _ws_server.close()
-        await _ws_server.wait_closed()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if ws_server is not None:
+            ws_server.close()
+            await ws_server.wait_closed()
 
 
 # ---------------------------------------------------------------------------
@@ -607,8 +735,8 @@ async def run_batch(operations: list) -> str:
 
 async def run_standalone() -> None:
     """Run only the WebSocket server."""
-    logger.info("Starting standalone WebSocket bridge on ws://0.0.0.0:3579")
-    server = await websockets.serve(_ws_handler, "0.0.0.0", 3579)
+    logger.info("Starting standalone WebSocket bridge on ws://0.0.0.0:%d", WS_PORT)
+    server = await websockets.serve(_ws_handler, "0.0.0.0", WS_PORT)
     logger.info("WebSocket server ready. Press Ctrl+C to stop.")
     try:
         await asyncio.Future()
